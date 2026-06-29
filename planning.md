@@ -8,7 +8,7 @@
 
 2. Stylometric heuristics: measurable statistical properties that differ between human and AI writing, such as sentence length variance, type-token ratio (vocabulary diversity), punctuation density, or average sentence complexity. AI text tends to be more uniform; human writing is more variable. Computable in pure Python. Stylometric heuristics can misclassify texts that naturally exhibit low vocabulary diversity or consistent sentence structure.
 
-Neither signal can independently reliably determine the authorship of a written work. Human writing tends to vary widely, and some human-made written works may exhibit qualities similar or identical to those of AI-generated text. Skilled human writers may produce polished, uniform prose that resembles AI-generated text, and AI-generated text can be edited to appear more human.
+Neither signal can independently reliably determine the authorship of a written work. Human writing tends to vary widely, and some human-made written works may exhibit qualities similar or identical to those of AI-generated text or vice-versa. Skilled human writers may produce polished, uniform prose that resembles AI-generated text, and AI-generated text can be edited to appear more human or deviate from common patterns that identifies it as AI-generated.
 
 Both signals output a score measuring the likelihood that the provided text is AI-generated, ranging from 0.0 (least likely) to 1.0 (most likely). Then, the weighted average will be computed from the outputs of both signals to obtain the final confidence score.
 
