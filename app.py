@@ -139,37 +139,150 @@ def llm_classify(text: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Confidence calculator & label assignment  (stubs — completed in M4 / M5)
+# Confidence calculator & label assignment
 # ---------------------------------------------------------------------------
 
-def compute_confidence(llm_score: float, stylo_score: float) -> float:
-    """Weighted average: 60 % LLM + 40 % stylometric."""
+def compute_confidence(llm_score: float, stylo_score: float, short_text: bool = False) -> float:
+    """
+    Combine LLM and stylometric scores into a final confidence score.
+
+    For normal-length text: weighted average (60% LLM, 40% stylometric).
+    For short text (< 5 sentences or < 60 words): stylometrics are unreliable
+    due to small sample size, so the LLM score is used directly. This matches
+    the short-text edge case documented in planning.md.
+    """
+    if short_text:
+        return round(llm_score, 4)
     return round(0.6 * llm_score + 0.4 * stylo_score, 4)
 
 
-def assign_label(confidence: float) -> tuple[str, str]:
+def assign_label(confidence: float) -> tuple[str, str, str]:
     """
-    Return (classification, label) based on the confidence score.
+    Map a confidence score to a classification, short label, and full
+    transparency label text shown to readers on the platform.
+
+    Returns (classification, short_label, label_text).
 
     Thresholds (from planning.md):
-        0.00 – 0.39  → High confidence human
-        0.40 – 0.69  → Uncertain
-        0.70 – 1.00  → High confidence AI
+        0.00 - 0.39  -> High confidence human
+        0.40 - 0.69  -> Uncertain
+        0.70 - 1.00  -> High confidence AI
+
+    False-positive protection: the "High confidence AI" verdict is
+    intentionally reserved for scores >= 0.70 so borderline cases
+    always fall into "Uncertain" rather than wrongly flagging human work.
     """
     if confidence < 0.40:
-        return "likely_human", "High confidence human"
+        return (
+            "likely_human",
+            "High confidence human",
+            (
+                "High confidence human. "
+                "Analysis found strong evidence that a human author wrote this content. "
+                "This assessment is based on multiple detection signals and is not a "
+                "definitive determination."
+            ),
+        )
     elif confidence < 0.70:
-        return "uncertain", "Uncertain"
+        return (
+            "uncertain",
+            "Uncertain",
+            (
+                "Uncertain. "
+                "Analysis could not confidently determine whether this content is "
+                "human or AI-generated. The available evidence is mixed or inconclusive."
+            ),
+        )
     else:
-        return "likely_ai", "High confidence AI"
+        return (
+            "likely_ai",
+            "High confidence AI",
+            (
+                "High confidence AI. "
+                "Analysis found strong evidence that this content was generated or "
+                "substantially assisted by AI. This assessment is based on multiple "
+                "detection signals and is not a definitive determination."
+            ),
+        )
 
 
 def stylometric_analyze(text: str) -> float:
     """
-    Placeholder — implemented fully in M4.
-    Returns 0.5 (neutral) so the full pipeline runs end-to-end in M3.
+    Signal 2: Stylometric heuristics.
+
+    Computes three structural metrics and combines them into a single
+    AI-likelihood score in [0.0, 1.0]:
+
+      1. Sentence length variance (SLV)
+         AI text tends to have uniform sentence lengths; human writing
+         is more variable. Low variance → higher AI likelihood.
+
+      2. Type-token ratio (TTR)
+         Vocabulary diversity: unique words / total words.
+         AI text tends toward slightly lower diversity at the local level.
+         Lower TTR → higher AI likelihood.
+
+      3. Punctuation density (PD)
+         Punctuation characters / total characters.
+         AI text is often punctuated more consistently and densely than
+         casual human writing. Higher density → higher AI likelihood.
+
+    Each metric is normalised to [0.0, 1.0] and averaged into a combined
+    stylometric score. Short texts (< 2 sentences or < 20 words) return
+    0.5 to signal genuine uncertainty rather than a false reading.
     """
-    return 0.5
+    import re
+    import math
+
+    text = text.strip()
+    if not text:
+        return 0.5
+
+    # ── Tokenise ─────────────────────────────────────────────────────────────
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if s.strip()]
+    words     = re.findall(r"\b\w+\b", text.lower())
+
+    if len(sentences) < 2 or len(words) < 20:
+        return 0.5, True   # not enough signal; flag as short text
+
+    # Flag short texts (under 5 sentences or 60 words) so compute_confidence
+    # can defer entirely to the LLM score rather than dilute it with unreliable
+    # stylometric readings caused by small sample size.
+    is_short = len(sentences) < 5 or len(words) < 60
+
+    # ── Metric 1: Sentence length variance ───────────────────────────────────
+    # Low variance (uniform lengths) → AI-like → higher score.
+    sent_lengths = [len(re.findall(r"\b\w+\b", s)) for s in sentences]
+    mean_len     = sum(sent_lengths) / len(sent_lengths)
+    variance     = sum((l - mean_len) ** 2 for l in sent_lengths) / len(sent_lengths)
+    std_dev      = math.sqrt(variance)
+
+    # Human writing std_dev is typically 4-12 words; AI text is closer to 0-4.
+    # Tightened normaliser: /10 instead of /15 so moderate uniformity registers more strongly.
+    slv_score = 1.0 - min(std_dev / 10.0, 1.0)
+
+    # ── Metric 2: Type-token ratio ────────────────────────────────────────────
+    # Lower vocabulary diversity → more AI-like → higher score.
+    ttr = len(set(words)) / len(words)
+
+    # Map TTR range [0.6, 0.95] → AI score [1.0, 0.0]; clamp outside that range.
+    # Shifted up from [0.4, 0.9]: short formal text naturally has high TTR,
+    # so the upper bound must reach 0.95 to avoid always scoring near zero.
+    ttr_score = 1.0 - max(0.0, min((ttr - 0.6) / 0.35, 1.0))
+
+    # ── Metric 3: Punctuation density ────────────────────────────────────────
+    # Higher punctuation density → more AI-like → higher score.
+    punct_chars = sum(1 for ch in text if ch in '.,;:!?"\'-–—()')
+    pd          = punct_chars / max(len(text), 1)
+
+    # Map PD range [0.005, 0.08] → AI score [0.0, 1.0]; clamp outside that range.
+    # Lowered floor from 0.02 to 0.005 so lightly punctuated AI text isn't zeroed out.
+    pd_score = max(0.0, min((pd - 0.005) / 0.075, 1.0))
+
+    # ── Combine metrics ───────────────────────────────────────────────────────
+    # TTR is down-weighted: short texts always have high TTR regardless of authorship.
+    stylo_score = round((0.45 * slv_score) + (0.15 * ttr_score) + (0.40 * pd_score), 4)
+    return stylo_score, is_short
 
 
 # ---------------------------------------------------------------------------
@@ -217,12 +330,13 @@ def submit():
         app.logger.error("LLM classification failed: %s", exc)
         return jsonify({"error": "LLM classification service unavailable."}), 502
 
-    # --- Signal 2: Stylometric heuristics (stub — implemented in M4) ---
-    stylo_score = stylometric_analyze(text)
+    # --- Signal 2: Stylometric heuristics ---
+    stylo_score, is_short = stylometric_analyze(text)
 
     # --- Combine signals ---
-    confidence = compute_confidence(llm_score, stylo_score)
-    attribution, label = assign_label(confidence)
+    # Short texts defer entirely to the LLM score (see compute_confidence).
+    confidence = compute_confidence(llm_score, stylo_score, short_text=is_short)
+    attribution, label, label_text = assign_label(confidence)
 
     # --- Persist to database ---
     timestamp = now_iso()
@@ -234,7 +348,7 @@ def submit():
                  llm_score, stylo_score, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'classified', ?)
             """,
-            (text, creator_id, attribution, confidence, label,
+            (text, creator_id, attribution, confidence, label_text,
              llm_score, stylo_score, timestamp),
         )
         content_id = cursor.lastrowid
@@ -255,6 +369,7 @@ def submit():
         "attribution": attribution,
         "confidence":  confidence,
         "label":       label,
+        "label_text":  label_text,
         "status":      "classified",
     }), 200
 
@@ -296,14 +411,84 @@ def get_log():
 
 
 # ---------------------------------------------------------------------------
-# POST /appeal  (stub — implemented fully in M5)
+# POST /appeal
 # ---------------------------------------------------------------------------
 
 @app.route("/appeal", methods=["POST"])
 @limiter.limit("10 per minute;100 per day")
 def appeal():
-    """Stub endpoint — full implementation in M5."""
-    return jsonify({"status": "not_implemented"}), 501
+    """
+    Accept a creator's appeal against their content's classification.
+
+    Request body (JSON):
+        {
+            "content_id":        <int>,
+            "creator":           "<name or identifier of the appellant>",
+            "reason":            "<explanation of why the classification is incorrect>"
+        }
+
+    On success the content's status moves from "classified" to "under_review"
+    and a structured audit log entry is created. The original classification
+    is preserved until a human reviewer makes a final decision.
+
+    Response (JSON):
+        { "status": "under_review" }
+    """
+    body = request.get_json(silent=True)
+    if not body:
+        return jsonify({"error": "Request body must be JSON."}), 400
+
+    content_id = body.get("content_id")
+    creator    = body.get("creator", "").strip()
+    reason     = body.get("reason", "").strip()
+
+    if content_id is None:
+        return jsonify({"error": "'content_id' is required."}), 400
+    if not creator:
+        return jsonify({"error": "'creator' is required."}), 400
+    if not reason:
+        return jsonify({"error": "'reason' is required."}), 400
+
+    timestamp = now_iso()
+
+    with get_db() as conn:
+        # Verify the content record exists and is in a appealable state
+        row = conn.execute(
+            "SELECT id, classification, confidence, status FROM content WHERE id = ?",
+            (content_id,),
+        ).fetchone()
+
+        if row is None:
+            return jsonify({"error": f"No content found with id {content_id}."}), 404
+
+        if row["status"] == "under_review":
+            return jsonify({"error": "An appeal for this content is already under review."}), 409
+
+        # Update content status to under_review
+        conn.execute(
+            "UPDATE content SET status = 'under_review' WHERE id = ?",
+            (content_id,),
+        )
+
+        # Write structured audit log entry for the appeal
+        conn.execute(
+            """
+            INSERT INTO audit_log
+                (content_id, creator_id, event, attribution, confidence,
+                 appeal_reason, timestamp, status)
+            VALUES (?, ?, 'appeal_received', ?, ?, ?, ?, 'under_review')
+            """,
+            (
+                content_id,
+                creator,
+                row["classification"],
+                row["confidence"],
+                reason,
+                timestamp,
+            ),
+        )
+
+    return jsonify({"status": "under_review"}), 200
 
 
 # ---------------------------------------------------------------------------
